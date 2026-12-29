@@ -45,14 +45,20 @@ def address_revoked(co_dir, address):
     return bool(matches) and all(record.get("revoked_at") for record in matches)
 
 
-def issue_ticket(co_dir, address, label, reusable=False):
+def issue_ticket(co_dir, address, label, reusable=False, *, replace_pending=False):
     agent = bytes.fromhex(address.removeprefix("0x"))
     if len(agent) != 32:
         raise ValueError("agent address must contain 32 bytes")
     token = secrets.token_bytes(12)
     code = base64.urlsafe_b64encode(token).decode().rstrip("=")
     with edit_tickets(co_dir) as records:
-        records[code] = {"label": label, "created_at": time.time(), "used_at": None, "reusable": reusable}
+        now = time.time()
+        if replace_pending and not reusable:
+            for record in records.values():
+                if (not record.get("address") and not record.get("reusable")
+                        and record["label"].strip() == label and ticket_available(record, now)):
+                    record["revoked_at"] = now
+        records[code] = {"label": label, "created_at": now, "used_at": None, "reusable": reusable}
     payload = base64.urlsafe_b64encode(agent + token).decode().rstrip("=")
     return f"「在干嘛」家人口令 #WC1.{payload}#\n长按这条消息，点「复制」，再打开「在干嘛」"
 

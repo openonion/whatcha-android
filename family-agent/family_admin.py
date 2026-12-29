@@ -110,6 +110,7 @@ def family_overview(directory: Path, storage: SessionStorage) -> dict:
     now = time.time()
     members = []
     labels = {}
+    pending = {}
     for code, record in read_tickets(directory).items():
         if record.get("reusable") or record.get("revoked_at"):
             continue
@@ -119,8 +120,14 @@ def family_overview(directory: Path, storage: SessionStorage) -> dict:
             members.append({"id": address, "label": record["label"], "paired": True})
         elif not address and ticket_available(record, now):
             # Only a presentation ID is needed. Never return the invite secret.
-            members.append({"id": hashlib.sha256(code.encode()).hexdigest(),
-                            "label": record["label"], "paired": False})
+            name = record["label"].strip()
+            pending[name] = hashlib.sha256(code.encode()).hexdigest()
+    # Keep the paired address and the revocable invitation distinct, even in one row.
+    for member in members:
+        invitation = pending.pop(member["label"].strip(), None)
+        if invitation:
+            member["pendingID"] = invitation
+    members.extend({"id": key, "label": name, "paired": False} for name, key in pending.items())
     conversations = []
     for session in storage.list():
         owner = session_owner(session)
@@ -263,7 +270,7 @@ def handler_for(directory: Path, address: str, token: str, storage: SessionStora
             except (ValueError, UnicodeError):
                 self.respond(400, {"error": "Invalid family label"})
                 return
-            invite = issue_ticket(directory, address, label)
+            invite = issue_ticket(directory, address, label, replace_pending=True)
             if parent_origin:
                 invite = f"家庭消息：{parent_origin}\n{invite}"
             self.respond(201, {"invitation": f"孩子名字：{child_name}\n{invite}"})

@@ -176,3 +176,21 @@ def test_direct_messages_are_idempotent_persistent_and_visible_only_to_recipient
             connection.close()
             server.shutdown()
             server_thread.join(timeout=5)
+
+
+def test_reinvite_rotates_only_the_pending_secret(tmp_path):
+    from ticket import issue_ticket, read_tickets, ticket_available
+
+    with edit_tickets(tmp_path) as records:
+        records["paired"] = {"address": "phone", "label": "Mom", "used_at": 1}
+    address = "0x" + "11" * 32
+    for label in ["Dad", "Mom", "Mom"]:
+        issue_ticket(tmp_path, address, label, replace_pending=True)
+    paired, dad, old, new = read_tickets(tmp_path).values()
+    assert not paired.get("revoked_at")
+    assert ticket_available(dad, time.time()) and ticket_available(new, time.time())
+    assert not ticket_available(old, time.time())
+    members = family_overview(tmp_path, Mock(**{"list.return_value": []}))["members"]
+    assert len(members) == 2
+    assert members[0]["id"] == "phone" and members[0]["paired"]
+    assert len(members[0]["pendingID"]) == 64
