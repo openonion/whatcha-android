@@ -328,8 +328,16 @@ def handler_for(directory: Path, address: str, token: str, storage: SessionStora
                 params = parse_qs(path.query)
                 record = storage.get(params.get("session", [""])[0])
                 if record and session_owner(record) in paired_addresses(directory):
+                    requested = params.get("id", [None])[0]
+                    revision = params.get("mediaID", [None])[0]
+                    # A failed prompt can occupy the next slot without a messages row.
+                    # Alias only that slot, never an earlier attachment.
+                    next_slot = f"msg-{len((record.session or {}).get('messages', []))}"
                     for item in chat_messages(record, include_photos=True):
-                        if item["id"] == params.get("id", [None])[0] and item.get(kind):
+                        alias = item["id"] == "current-prompt" and requested == next_slot
+                        if (item["id"] == requested or alias) and item.get(kind):
+                            if revision and revision != item.get("mediaID"):
+                                break
                             self.respond(200, {kind: item[kind]})
                             return
                 self.respond(404, {"error": "Photo unavailable"})

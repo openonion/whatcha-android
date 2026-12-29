@@ -307,7 +307,7 @@ def test_prompt_only_photo_reaches_paired_child_after_failed_turn(tmp_path, monk
         raise RuntimeError("offline")
 
     monkeypatch.setattr(Agent, "input", fail)
-    session = {"messages": [], "requester": {"address": "phone"}}
+    session = {"messages": [{"role": "system", "content": "hidden"} for _ in range(5)], "requester": {"address": "phone"}}
     with pytest.raises(RuntimeError):
         FamilyAgent.input(object.__new__(FamilyAgent), "[照片]", session=session,
                           images=["data:image/jpeg;base64,/9j/"])
@@ -329,6 +329,10 @@ def test_prompt_only_photo_reaches_paired_child_after_failed_turn(tmp_path, monk
             [photo] = body["conversations"][0]["messages"]
             assert photo["id"] == "current-prompt" and photo["hasPhoto"] and "photo" not in photo
             assert fetch("/family/photo?session=chat&id=current-prompt") == (200, {"photo": "/9j/"})
+            assert fetch("/family/photo?session=chat&id=msg-5") == (200, {"photo": "/9j/"})
+            assert fetch("/family/photo?session=chat&id=msg-4")[0] == 404
+            assert fetch("/family/photo?session=chat&id=current-prompt&mediaID=stale")[0] == 404
+            assert fetch("/family/photo?session=chat&id=current-prompt&mediaID=" + photo["mediaID"])[0] == 200
             with pytest.raises(RuntimeError):
                 FamilyAgent.input(object.__new__(FamilyAgent), "[照片]", session=session,
                                   images=["data:image/jpeg;base64,/9j/AQ=="])
@@ -353,3 +357,21 @@ def test_failed_voice_is_available_without_embedding_in_overview(monkeypatch):
     assert chat_messages(record, include_photos=True)[0]["voice"] == "AAAAAGZ0eXA="
     session["messages"].append({"role": "user", "content": "[语音 3秒]"})
     assert chat_messages(record)[0]["hasVoice"]
+
+
+def test_real_host_keeps_failed_turn_photo(tmp_path, monkeypatch):
+    import pytest
+    from agent import Agent, FamilyAgent
+    from connectonion.network.host.session.turn import input_handler
+    from family_admin import chat_messages
+
+    monkeypatch.setattr(Agent, "input", Mock(side_effect=RuntimeError("offline")))
+    storage = SessionStorage(tmp_path / "sessions.jsonl")
+    with pytest.raises(RuntimeError, match="offline"):
+        input_handler(lambda: object.__new__(FamilyAgent), storage, "[照片]", 3600,
+                      session={"session_id": "chat"}, requester={"address": "phone"},
+                      images=["data:image/jpeg;base64,/9j/"])
+    record = storage.get("chat")
+    assert record.status == "failed"
+    [row] = chat_messages(record, include_photos=True)
+    assert row["hasPhoto"] and row["photo"] == "/9j/"
