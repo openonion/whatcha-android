@@ -252,3 +252,23 @@ def test_failed_photo_is_readable_without_resending_it_to_model(monkeypatch):
     record = Session(session_id="chat", status="failed", prompt="[照片]", session=session)
     [message] = chat_messages(record, include_photos=True)
     assert message["photo"] == "/9j/"
+
+
+def test_agent_exposes_only_the_credit_error_code(monkeypatch):
+    import pytest
+    from agent import Agent, FamilyAgent
+    from connectonion.network.host.session.mode import ModeTransactionError
+
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(Agent, "input", fail)
+    agent = object.__new__(FamilyAgent)
+    error = RuntimeError("sensitive provider response")
+    error.status_code = 402
+    with pytest.raises(ModeTransactionError) as exc:
+        agent.input("Hello")
+    assert (exc.value.code, exc.value.message) == (402, "Insufficient credits")
+    error.status_code = 500
+    with pytest.raises(RuntimeError):
+        agent.input("Hello")
