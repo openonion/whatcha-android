@@ -216,7 +216,8 @@ def chat_messages(session, *, include_photos=False):
             if not isinstance(archived, dict) or not isinstance(archived.get("index"), int):
                 continue
             photo = photo_content(archived.get("url"))
-            if photo or archived.get("voice"):
+            text = archived.get("text")
+            if photo or archived.get("voice") or (isinstance(text, str) and text):
                 position = next((i for i, row in enumerate(messages)
                                  if row["id"].startswith("msg-") and row["id"][4:].isdigit()
                                  and int(row["id"][4:]) >= archived["index"]), len(messages))
@@ -225,6 +226,10 @@ def chat_messages(session, *, include_photos=False):
                     saved.update(text="[照片]", hasPhoto=True)
                     if include_photos:
                         saved["photo"] = photo
+                if isinstance(text, str) and text:
+                    saved["text"] = text
+                if type(archived.get("at")) is int:
+                    saved["at"] = archived["at"]
                 messages.insert(position, saved)
     # Some Host versions checkpoint only the current prompt on a failed turn.
     if session.status in ("failed", "running", "interrupted") and session.prompt:
@@ -232,12 +237,17 @@ def chat_messages(session, *, include_photos=False):
         # Only the next slot belongs to it. Never borrow a previous turn's image.
         key = f"msg-{len(payload.get('messages', []))}"
         photo = photo_content(photos.get(key)) if isinstance(photos, dict) else None
+        pending = payload.get("family_failed_prompt")
+        checkpoint = (isinstance(pending, dict) and pending.get("index") == len(payload.get("messages", []))
+                      and pending.get("text") == session.prompt)
         if photo:
             messages.append({"id": "current-prompt", "sender": "user", "text": session.prompt,
                              "hasPhoto": True, **({"photo": photo} if include_photos else {})})
-        elif ((isinstance(payload.get("family_voices"), dict) and key in payload["family_voices"])
+        elif (checkpoint or (isinstance(payload.get("family_voices"), dict) and key in payload["family_voices"])
               or not messages or messages[-1]["sender"] != "user" or messages[-1]["text"] != session.prompt):
             messages.append({"id": "current-prompt", "sender": "user", "text": session.prompt})
+        if checkpoint and type(pending.get("at")) is int:
+            messages[-1]["at"] = pending["at"]
     voices = payload.get("family_voices") or {}
     for message in messages:
         if message["sender"] != "user":

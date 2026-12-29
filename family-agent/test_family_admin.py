@@ -375,3 +375,84 @@ def test_real_host_keeps_failed_turn_photo(tmp_path, monkeypatch):
     assert record.status == "failed"
     [row] = chat_messages(record, include_photos=True)
     assert row["hasPhoto"] and row["photo"] == "/9j/"
+
+
+def test_offline_history_survives_repeated_empty_host_checkpoints(tmp_path, monkeypatch):
+    import pytest
+    from agent import Agent, FamilyAgent
+    from connectonion.network.host.session import turn
+    from family_admin import chat_messages
+
+    monkeypatch.setattr(Agent, "input", Mock(side_effect=RuntimeError("offline")))
+    storage = SessionStorage(tmp_path / "sessions.jsonl")
+
+    def send(prompt, images=None):
+        with pytest.raises(RuntimeError, match="offline"):
+            turn.input_handler(lambda: object.__new__(FamilyAgent), storage, prompt, 3600,
+                               session={"session_id": "chat"}, requester={"address": "phone"},
+                               images=images)
+        return storage.get("chat")
+
+    # Older Hosts checkpoint only Session.prompt. The phone supplies just the id.
+    with monkeypatch.context() as old:
+        old.setattr(turn, "_keep_message", lambda *_: None, raising=False)
+        send("Home?")
+        send("Home?")
+        record = send("[Photo]", ["data:image/jpeg;base64,/9j/"])
+        assert record.session["messages"] == []
+        rows = chat_messages(record, include_photos=True)
+        assert [m["text"] for m in rows] == ["Home?", "Home?", "[Photo]"]
+        assert rows[-1]["id"] == "current-prompt" and rows[-1]["hasPhoto"]
+        assert rows[-1]["photo"] == "/9j/"
+    # Upgrading to a Host which writes user rows must not duplicate the turn.
+    send("Dinner?")
+    rows = chat_messages(send("When?"), include_photos=True)
+    assert [m["text"] for m in rows] == ["Home?", "Home?", "[Photo]", "Dinner?", "When?"]
+    assert len({m["id"] for m in rows}) == 5
+    assert [m.get("photo") for m in rows] == [None, None, "/9j/", None, None]
+
+
+def test_offline_text_photo_text_photo_through_family_http(tmp_path, monkeypatch):
+    """A phone reconnects by session ID only. The Host never appends a row."""
+    import pytest
+    from agent import Agent, FamilyAgent
+    from connectonion.network.host.session import turn
+
+    monkeypatch.setattr(Agent, "input", Mock(side_effect=RuntimeError("offline")))
+    monkeypatch.setattr(turn, "_keep_message", lambda *_: None, raising=False)
+    with edit_tickets(tmp_path) as tickets:
+        tickets["accepted"] = {"address": "phone", "label": "Mom"}
+    path = tmp_path / "sessions.jsonl"
+    for prompt, jpeg in [("Home?", None), ("[照片]", "/9j/"), ("Dinner?", None), ("[照片]", "/9j/AQ==")]:
+        with pytest.raises(RuntimeError, match="offline"):
+            turn.input_handler(lambda: object.__new__(FamilyAgent), SessionStorage(path), prompt, 3600,
+                               session={"session_id": "chat"}, requester={"address": "phone"},
+                               images=["data:image/jpeg;base64," + jpeg] if jpeg else None)
+    storage = SessionStorage(path)
+    assert storage.get("chat").session["messages"] == []
+    handler = handler_for(tmp_path, "0x" + "33" * 32, "admin", storage, "Child")
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            def get(route):
+                conn = HTTPConnection(*server.server_address, timeout=5)
+                try:
+                    conn.request("GET", route, headers={"Authorization": "Bearer admin"})
+                    response = conn.getresponse()
+                    assert response.status == 200
+                    return json.load(response)
+                finally:
+                    conn.close()
+
+            [chat] = get("/family")["conversations"]
+            rows = chat["messages"]
+            assert [row["text"] for row in rows] == ["Home?", "[照片]", "Dinner?", "[照片]"]
+            assert len({row["id"] for row in rows}) == 4
+            assert all(row["at"] > 0 and "photo" not in row for row in rows)
+            photos = [row for row in rows if row.get("hasPhoto")]
+            assert [get("/family/photo?session=chat&id=" + row["id"])["photo"]
+                    for row in photos] == ["/9j/", "/9j/AQ=="]
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
