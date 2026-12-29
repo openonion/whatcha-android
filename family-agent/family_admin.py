@@ -1,5 +1,7 @@
 """Private HTTPS service for the child-side Whatcha app."""
 import argparse
+import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -106,6 +108,61 @@ def _chat_timestamps(session: dict) -> dict[tuple[str, str], int]:
     return timestamps
 
 
+def photo_content(url):
+    if not isinstance(url, str) or len(url) > 1_400_000:
+        return None
+    prefix, _, encoded = url.partition(",")
+    if prefix not in ("data:image/jpeg;base64", "data:image/png;base64"):
+        return None
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error):
+        return None
+    if data.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n")):
+        return encoded
+    return None
+
+
+def chat_messages(session, *, include_photos=False):
+    payload = session.session or {}
+    timestamps = _chat_timestamps(payload)
+    photos = payload.get("family_photos")
+    messages = []
+    for item in session_to_chat_items(payload):
+        sender, content = item["type"], item.get("content")
+        if sender not in ("user", "agent"):
+            continue
+        url = None
+        if sender == "user" and isinstance(photos, dict):
+            url = photos.get(item["id"])
+        if isinstance(content, list):
+            parts = [p for p in content if isinstance(p, dict)]
+            content = "\n".join(p["text"] for p in parts
+                                if p.get("type") == "text" and isinstance(p.get("text"), str))
+            if sender == "user":
+                for part in parts:
+                    if part.get("type") == "image_url":
+                        image = part.get("image_url")
+                        url = image.get("url") if isinstance(image, dict) else image
+                        break
+        if not isinstance(content, str) or not (content or url):
+            continue
+        message = {"id": item["id"], "sender": sender, "text": content}
+        if photo := photo_content(url):
+            message["hasPhoto"] = True
+            if include_photos:
+                message["photo"] = photo
+        at = timestamps.get((sender, item["id"]))
+        if at is not None:
+            message["at"] = at
+        messages.append(message)
+    # Some Host versions checkpoint only the current prompt on a failed turn.
+    if session.status in ("failed", "running", "interrupted") and session.prompt:
+        if not messages or messages[-1]["sender"] != "user" or messages[-1]["text"] != session.prompt:
+            messages.append({"id": "current-prompt", "sender": "user", "text": session.prompt})
+    return messages
+
+
 def family_overview(directory: Path, storage: SessionStorage) -> dict:
     now = time.time()
     members = []
@@ -134,16 +191,7 @@ def family_overview(directory: Path, storage: SessionStorage) -> dict:
         label = labels.get(owner)
         if label is None:
             continue
-        payload = session.session or {}
-        timestamps = _chat_timestamps(payload)
-        messages = []
-        for item in session_to_chat_items(payload):
-            if item["type"] in ("user", "agent") and isinstance(item.get("content"), str):
-                message = {"id": item["id"], "sender": item["type"], "text": item["content"]}
-                at = timestamps.get((item["type"], item["id"]))
-                if at is not None:
-                    message["at"] = at
-                messages.append(message)
+        messages = chat_messages(session)
         if messages:
             conversations.append({"id": session.session_id, "parent": owner, "label": label, "messages": messages})
     return {"members": members, "conversations": conversations}
@@ -181,6 +229,16 @@ def handler_for(directory: Path, address: str, token: str, storage: SessionStora
                 self.read_messages(path)
                 return
             if not self.authorized():
+                return
+            if path.path == "/family/photo":
+                params = parse_qs(path.query)
+                record = storage.get(params.get("session", [""])[0])
+                if record and session_owner(record) in paired_addresses(directory):
+                    for item in chat_messages(record, include_photos=True):
+                        if item["id"] == params.get("id", [None])[0] and item.get("photo"):
+                            self.respond(200, {"photo": item["photo"]})
+                            return
+                self.respond(404, {"error": "Photo unavailable"})
                 return
             if path.path == "/family/sent-messages":
                 try:

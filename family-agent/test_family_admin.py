@@ -194,3 +194,61 @@ def test_reinvite_rotates_only_the_pending_secret(tmp_path):
     assert len(members) == 2
     assert members[0]["id"] == "phone" and members[0]["paired"]
     assert len(members[0]["pendingID"]) == 64
+
+
+def test_photo_stays_out_of_overview_and_requires_admin_and_pairing(tmp_path):
+    import base64
+    data = base64.b64encode(b"\xff\xd8\xffsynthetic").decode()
+    with edit_tickets(tmp_path) as tickets:
+        tickets["accepted"] = {"address": "phone", "label": "Mom"}
+    storage = SessionStorage(tmp_path / "sessions.jsonl")
+    storage.save(Session(session_id="chat", status="done", prompt="Look", session={
+        "requester": {"address": "phone"}, "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "Look"},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + data}}]},
+            {"role": "user", "internal": True, "content": "secret"},
+        ]}))
+    [chat] = family_overview(tmp_path, storage)["conversations"]
+    assert chat["messages"] == [{"id": "msg-0", "sender": "user", "text": "Look", "hasPhoto": True}]
+    handler = handler_for(tmp_path, "0x" + "33" * 32, "admin", storage, "Child")
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            def fetch(token):
+                conn = HTTPConnection(*server.server_address, timeout=5)
+                conn.request("GET", "/family/photo?session=chat&id=msg-0",
+                             headers={"Authorization": "Bearer " + token})
+                response = conn.getresponse()
+                return response.status, json.load(response)
+            assert fetch("wrong")[0] == 401
+            assert fetch("admin") == (200, {"photo": data})
+            with edit_tickets(tmp_path) as tickets:
+                tickets["accepted"]["revoked_at"] = time.time()
+            assert fetch("admin")[0] == 404
+        finally:
+            server.shutdown()
+
+
+def test_failed_turn_keeps_parent_question():
+    from family_admin import chat_messages
+    record = Session(session_id="chat", status="failed", prompt="Home yet?", session={"messages": []})
+    assert chat_messages(record)[0]["text"] == "Home yet?"
+
+
+def test_failed_photo_is_readable_without_resending_it_to_model(monkeypatch):
+    import pytest
+    from agent import Agent, FamilyAgent
+    from family_admin import chat_messages
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(Agent, "input", fail)
+    session = {"messages": []}
+    with pytest.raises(RuntimeError):
+        FamilyAgent.input(object.__new__(FamilyAgent), "[照片]", session=session,
+                          images=["data:image/jpeg;base64,/9j/"])
+    session["messages"].append({"role": "user", "content": "[照片]"})
+    record = Session(session_id="chat", status="failed", prompt="[照片]", session=session)
+    [message] = chat_messages(record, include_photos=True)
+    assert message["photo"] == "/9j/"
