@@ -79,6 +79,18 @@ class FamilyAgent(Agent):
             # A prompt-only checkpoint leaves the next message index unused.
             # Retire that photo before another turn can claim the same slot.
             key = f"msg-{len(session.get('messages', []))}"
+            voices = session.setdefault("family_voices", {})
+            if key in voices:
+                saved = f"saved-photo-{len(session.get('family_photo_history', []))}"
+                voices[saved] = voices.pop(key)
+                session.setdefault("family_photo_history", []).append({
+                    "voice": True, "index": len(session.get("messages", []))
+                })
+            files = kwargs.get("files") or []
+            if files and isinstance(files[0], dict):
+                audio = files[0].get("data")
+                if isinstance(audio, str) and audio.startswith("data:audio/mp4;base64,") and len(audio) <= 1_400_000:
+                    voices[key] = audio
             photos = session.get("family_photos")
             if isinstance(photos, dict) and key in photos:
                 session.setdefault("family_photo_history", []).append({

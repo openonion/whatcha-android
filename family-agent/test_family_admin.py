@@ -144,9 +144,10 @@ def test_direct_messages_are_idempotent_persistent_and_visible_only_to_recipient
             response = connection.getresponse()
             return response.status, json.load(response)
 
-        def send(text):
-            connection.request("POST", "/family/child-messages",
-                               json.dumps({"id": message_id, "parent": parent, "text": text}),
+        def send(text, media=None):
+            endpoint = "/family/child-media" if media else "/family/child-messages"
+            connection.request("POST", endpoint,
+                               json.dumps({"id": message_id, "parent": parent, "text": text, "media": media}),
                                {"Authorization": "Bearer admin"})
             result = connection.getresponse()
             result.read()
@@ -165,6 +166,16 @@ def test_direct_messages_are_idempotent_persistent_and_visible_only_to_recipient
             assert get_after(0, stranger)[0] == 403
             assert get_after(0, timestamp=1)[0] == 401
             assert ChildMessages(tmp_path).list(parent) == [message]
+            photo = {"kind": "photo", "data": "/9j/"}
+            voice = {"kind": "voice", "data": "AAAAAGZ0eXA=", "seconds": 3}
+            message_id = str(uuid4())
+            assert send("Photo", {"kind": "photo", "data": "bad"}) == 400
+            assert send("Photo", photo) == send("Photo", photo) == 200
+            assert send("Photo", voice) == 409
+            message_id = str(uuid4())
+            assert send("Voice", voice) == 200
+            assert [row["media"] for row in get_after(message["sequence"])[1]["messages"]] == [photo, voice]
+            assert get_after(0, stranger)[0] == 403
             connection.request("POST", "/family/revoke", json.dumps({"id": parent}),
                                {"Authorization": "Bearer admin"})
             revoked = connection.getresponse()
@@ -325,3 +336,20 @@ def test_prompt_only_photo_reaches_paired_child_after_failed_turn(tmp_path, monk
             assert [m["photo"] for m in chat_messages(record, include_photos=True)] == ["/9j/", "/9j/AQ=="]
         finally:
             server.shutdown()
+
+def test_failed_voice_is_available_without_embedding_in_overview(monkeypatch):
+    import pytest
+    from agent import Agent, FamilyAgent
+    from family_admin import chat_messages
+
+    monkeypatch.setattr(Agent, "input", Mock(side_effect=RuntimeError("offline")))
+    session = {"messages": [], "requester": {"address": "phone"}}
+    with pytest.raises(RuntimeError):
+        FamilyAgent.input(object.__new__(FamilyAgent), "[语音 3秒]", session=session,
+                          files=[{"name": "voice.m4a", "data": "data:audio/mp4;base64,AAAAAGZ0eXA="}])
+    record = Session(session_id="chat", status="failed", prompt="[语音 3秒]", session=session)
+    [item] = chat_messages(record)
+    assert item["hasVoice"] and "voice" not in item
+    assert chat_messages(record, include_photos=True)[0]["voice"] == "AAAAAGZ0eXA="
+    session["messages"].append({"role": "user", "content": "[语音 3秒]"})
+    assert chat_messages(record)[0]["hasVoice"]

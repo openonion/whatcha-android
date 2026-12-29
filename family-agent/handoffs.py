@@ -62,7 +62,7 @@ class Handoffs:
         host = "api.sandbox.push.apple.com" if os.environ.get("WHATCHA_APNS_SANDBOX") == "1" else "api.push.apple.com"
         with closing(self.connect()) as db:
             tokens = [row["token"] for row in db.execute("SELECT token FROM devices LIMIT 10")]
-        payload = json.dumps({"aps": {"alert": {"title": "在干嘛", "body": "有一条家人的留言等你查看。"},
+        payload = json.dumps({"aps": {"alert": {"title-loc-key": "在干嘛", "loc-key": "有一条家人的留言等你查看。"},
                                       "sound": "default"}, "whatcha": "handoffs"})
         for token in tokens:
             try:
