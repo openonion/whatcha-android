@@ -285,3 +285,43 @@ def test_preview_is_latest_direct_message_per_paired_address(tmp_path):
     assert members[0]["lastDirect"]["text"] == "100"
     assert members[0]["lastDirect"]["at"] > 0
     assert all("lastDirect" not in member for member in members[1:])
+
+
+def test_prompt_only_photo_reaches_paired_child_after_failed_turn(tmp_path, monkeypatch):
+    import pytest
+    from agent import Agent, FamilyAgent
+    from family_admin import chat_messages
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(Agent, "input", fail)
+    session = {"messages": [], "requester": {"address": "phone"}}
+    with pytest.raises(RuntimeError):
+        FamilyAgent.input(object.__new__(FamilyAgent), "[照片]", session=session,
+                          images=["data:image/jpeg;base64,/9j/"])
+    with edit_tickets(tmp_path) as tickets:
+        tickets["accepted"] = {"address": "phone", "label": "Mom"}
+    storage = SessionStorage(tmp_path / "sessions.jsonl")
+    storage.save(Session(session_id="chat", status="failed", prompt="[照片]", session=session))
+    handler = handler_for(tmp_path, "0x" + "33" * 32, "admin", storage, "Child")
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            def fetch(path):
+                conn = HTTPConnection(*server.server_address, timeout=5)
+                conn.request("GET", path, headers={"Authorization": "Bearer admin"})
+                response = conn.getresponse()
+                return response.status, json.load(response)
+            status, body = fetch("/family")
+            assert status == 200
+            [photo] = body["conversations"][0]["messages"]
+            assert photo["id"] == "current-prompt" and photo["hasPhoto"] and "photo" not in photo
+            assert fetch("/family/photo?session=chat&id=current-prompt") == (200, {"photo": "/9j/"})
+            with pytest.raises(RuntimeError):
+                FamilyAgent.input(object.__new__(FamilyAgent), "[照片]", session=session,
+                                  images=["data:image/jpeg;base64,/9j/AQ=="])
+            record = Session(session_id="chat", status="failed", prompt="[照片]", session=session)
+            assert [m["photo"] for m in chat_messages(record, include_photos=True)] == ["/9j/", "/9j/AQ=="]
+        finally:
+            server.shutdown()

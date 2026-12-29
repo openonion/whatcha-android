@@ -74,12 +74,21 @@ def require_current_pairing(agent):
 
 class FamilyAgent(Agent):
     def input(self, prompt, *args, **kwargs):
+        session = kwargs.get("session")
+        if session:
+            # A prompt-only checkpoint leaves the next message index unused.
+            # Retire that photo before another turn can claim the same slot.
+            key = f"msg-{len(session.get('messages', []))}"
+            photos = session.get("family_photos")
+            if isinstance(photos, dict) and key in photos:
+                session.setdefault("family_photo_history", []).append({
+                    "url": photos.pop(key), "index": len(session.get("messages", []))
+                })
         try:
             return super().input(prompt, *args, **kwargs)
         except Exception as error:
             # The Host saves a failed prompt as plain text. Keep its photo out of
             # future model context but available to the authenticated family reader.
-            session = kwargs.get("session")
             images = kwargs.get("images")
             if session and images and isinstance(images[0], str) and len(images[0]) <= 1_400_000:
                 index = len(session.get("messages", []))

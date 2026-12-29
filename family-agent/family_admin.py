@@ -169,9 +169,29 @@ def chat_messages(session, *, include_photos=False):
         if at is not None:
             message["at"] = at
         messages.append(message)
+    # Insert prompt-only turns before the first later message at that slot.
+    history = payload.get("family_photo_history") or []
+    if isinstance(history, list):
+        for number, archived in enumerate(history):
+            if not isinstance(archived, dict) or not isinstance(archived.get("index"), int):
+                continue
+            if photo := photo_content(archived.get("url")):
+                position = next((i for i, row in enumerate(messages)
+                                 if row["id"].startswith("msg-") and row["id"][4:].isdigit()
+                                 and int(row["id"][4:]) >= archived["index"]), len(messages))
+                messages.insert(position, {"id": f"saved-photo-{number}", "sender": "user",
+                                           "text": "[照片]", "hasPhoto": True,
+                                           **({"photo": photo} if include_photos else {})})
     # Some Host versions checkpoint only the current prompt on a failed turn.
     if session.status in ("failed", "running", "interrupted") and session.prompt:
-        if not messages or messages[-1]["sender"] != "user" or messages[-1]["text"] != session.prompt:
+        # Older Hosts persist the prompt but never append the text-only user row.
+        # Only the next slot belongs to it. Never borrow a previous turn's image.
+        key = f"msg-{len(payload.get('messages', []))}"
+        photo = photo_content(photos.get(key)) if isinstance(photos, dict) else None
+        if photo:
+            messages.append({"id": "current-prompt", "sender": "user", "text": session.prompt,
+                             "hasPhoto": True, **({"photo": photo} if include_photos else {})})
+        elif not messages or messages[-1]["sender"] != "user" or messages[-1]["text"] != session.prompt:
             messages.append({"id": "current-prompt", "sender": "user", "text": session.prompt})
     return messages
 
