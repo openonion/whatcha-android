@@ -8,6 +8,7 @@ from pathlib import Path
 from threading import Thread
 
 from connectonion import Agent, before_llm, host
+from connectonion.core.exceptions import InsufficientCreditsError
 from connectonion.network.trust import TrustAgent
 from connectonion.network.trust.trust_agent import Decision
 from connectonion.network.trust.ws_admin import get_onboard_requirements
@@ -75,7 +76,7 @@ class FamilyAgent(Agent):
     def input(self, prompt, *args, **kwargs):
         try:
             return super().input(prompt, *args, **kwargs)
-        except Exception:
+        except Exception as error:
             # The Host saves a failed prompt as plain text. Keep its photo out of
             # future model context but available to the authenticated family reader.
             session = kwargs.get("session")
@@ -83,6 +84,10 @@ class FamilyAgent(Agent):
             if session and images and isinstance(images[0], str) and len(images[0]) <= 1_400_000:
                 index = len(session.get("messages", []))
                 session.setdefault("family_photos", {})[f"msg-{index}"] = images[0]
+            # The Host redacts unexpected exceptions. Only disclose a fixed account state.
+            if isinstance(error, InsufficientCreditsError) or getattr(error, "status_code", None) == 402:
+                from connectonion.network.host.session.mode import ModeTransactionError
+                raise ModeTransactionError(402, "Insufficient credits") from error
             raise
 
 
