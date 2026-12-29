@@ -52,6 +52,19 @@ class ChildMessages:
             record = db.execute("SELECT parent, text FROM messages WHERE id = ?", (message_id,)).fetchone()
             return (record["parent"], record["text"]) == (parent, text)
 
+    def add_previews(self, members: list[dict]) -> None:
+        # Use the parent/sequence index and never put sent messages in Host history.
+        with closing(self.connect()) as db:
+            for member in members:
+                if not member["paired"]:
+                    continue
+                row = db.execute(
+                    "SELECT text, at FROM messages WHERE parent = ? ORDER BY sequence DESC LIMIT 1",
+                    (member["id"],),
+                ).fetchone()
+                if row:
+                    member["lastDirect"] = dict(row)
+
     def list(self, parent: str, after: int = 0) -> list[dict]:
         with closing(self.connect()) as db:
             return [dict(row) for row in db.execute(
@@ -258,6 +271,7 @@ def handler_for(directory: Path, address: str, token: str, storage: SessionStora
                 self.respond(404, {"error": "Not found"})
                 return
             overview = family_overview(directory, storage)
+            child_messages.add_previews(overview["members"])
             paired = paired_addresses(directory)
             overview["handoffs"] = [item for item in handoffs.pending() if item["parent"] in paired]
             self.respond(200, overview)

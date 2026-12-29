@@ -272,3 +272,16 @@ def test_agent_exposes_only_the_credit_error_code(monkeypatch):
     error.status_code = 500
     with pytest.raises(RuntimeError):
         agent.input("Hello")
+
+
+def test_preview_is_latest_direct_message_per_paired_address(tmp_path):
+    store = ChildMessages(tmp_path)
+    for index in range(101):
+        store.send("mom", str(uuid4()), str(index))
+    store.send("dad", str(uuid4()), "Other phone")
+    members = [{"id": "mom", "paired": True}, {"id": "dad", "paired": False},
+               {"id": "new", "paired": True}]
+    store.add_previews(members)
+    assert members[0]["lastDirect"]["text"] == "100"
+    assert members[0]["lastDirect"]["at"] > 0
+    assert all("lastDirect" not in member for member in members[1:])
