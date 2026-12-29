@@ -2,6 +2,7 @@
 import argparse
 import base64
 import binascii
+import fcntl
 import hashlib
 import hmac
 import json
@@ -9,12 +10,14 @@ import os
 import re
 import sqlite3
 import ssl
+import tempfile
+import threading
 import time
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from connectonion.network.host.session.storage import SessionStorage, session_owner
 from connectonion.network.host.session.ui import session_to_chat_items
@@ -22,7 +25,7 @@ from nacl.exceptions import BadSignatureError
 from nacl.signing import VerifyKey
 from handoffs import Handoffs
 
-from ticket import address_revoked, edit_tickets, issue_ticket, read_tickets, ticket_available
+from ticket import address_revoked, format_ticket, revoked_key, edit_tickets, issue_ticket, read_tickets, ticket_available
 
 
 class ChildMessages:
@@ -290,8 +293,62 @@ def family_overview(directory: Path, storage: SessionStorage) -> dict:
     return {"members": members, "conversations": conversations}
 
 
+def clear_family(directory, storage, child_messages, handoffs):
+    # Do not remove the revocation check for phones already promoted to contacts.
+    # Replace ticket secrets, names and addresses with deny-only fingerprints.
+    with edit_tickets(directory) as tickets:
+        for code, record in list(tickets.items()):
+            if record.get("reusable") or code.startswith("revoked-"):
+                continue
+            if owner := record.get("address"):
+                tickets[revoked_key(owner)] = {"revoked_at": time.time()}
+            del tickets[code]
+
+    # Use the same lock as SessionStorage.save/compact. Filter the full log,
+    # including old checkpoints and expired turns, not just storage.list().
+    removed = {key for key in read_tickets(directory) if key.startswith("revoked-")}
+    path = storage.path
+    with path.with_suffix(path.suffix + ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if path.exists():
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out, path.open("rb") as src:
+                    temporary = Path(out.name)
+                    latest = {}
+                    for line in src:
+                        if not line.strip():
+                            continue
+                        row = json.loads(line)
+                        owner = ((row.get("session") or {}).get("requester") or {}).get("address")
+                        if owner and revoked_key(owner) in removed:
+                            latest[row["session_id"]] = row.get("status")
+                            continue
+                        out.write(line)
+                    if any(status in storage.UNFINISHED for status in latest.values()):
+                        raise ValueError("Family turn is still running")
+                    out.flush()
+                    os.fsync(out.fileno())
+                temporary.replace(path)
+                epoch = path.with_suffix(path.suffix + ".sync-epoch")
+                if epoch.exists():
+                    update = epoch.with_suffix(".sync-epoch.pending")
+                    update.write_text(uuid4().hex)
+                    update.replace(epoch)
+            finally:
+                if temporary:
+                    temporary.unlink(missing_ok=True)
+
+    for database, tables in ((child_messages, ("messages",)), (handoffs, ("handoffs", "devices"))):
+        with closing(database.connect()) as db, db:
+            db.execute("PRAGMA secure_delete=ON")
+            for table in tables:
+                db.execute(f"DELETE FROM {table}")
+
+
 def handler_for(directory: Path, address: str, token: str, storage: SessionStorage, child_name: str,
                 parent_origin: str | None = None):
+    mutations = threading.Lock()
     expected = f"Bearer {token}".encode()
     child_messages = ChildMessages(directory)
     handoffs = Handoffs(directory)
@@ -399,6 +456,38 @@ def handler_for(directory: Path, address: str, token: str, storage: SessionStora
         def do_POST(self) -> None:
             if not self.authorized():
                 return
+            with mutations:
+                self.mutate()
+
+        def mutate(self):
+            if self.path == "/family/delete-data":
+                try:
+                    if self.json_body(128) != {"confirm": "delete-family-data"}:
+                        raise ValueError
+                except ValueError:
+                    self.respond(400, {"error": "Confirmation required"})
+                    return
+                try:
+                    clear_family(directory, storage, child_messages, handoffs)
+                except (OSError, sqlite3.Error, ValueError, AttributeError):
+                    self.respond(500, {"error": "Deletion incomplete, retry"})
+                    return
+                self.respond(200, {"deleted": True})
+                return
+            if self.path == "/family/invitation":
+                # Only an explicit admin request can retrieve a still-unused code.
+                try:
+                    identifier = self.json_body(256).get("id")
+                except ValueError:
+                    identifier = None
+                for code, record in read_tickets(directory).items():
+                    if (not record.get("address") and not record.get("reusable")
+                            and ticket_available(record, time.time())
+                            and hashlib.sha256(code.encode()).hexdigest() == identifier):
+                        self.invitation(format_ticket(address, code), 200)
+                        return
+                self.respond(404, {"error": "Invitation unavailable"})
+                return
             if self.path in ("/family/child-messages", "/family/child-media"):
                 self.send_message()
                 return
@@ -432,9 +521,12 @@ def handler_for(directory: Path, address: str, token: str, storage: SessionStora
                 self.respond(400, {"error": "Invalid family label"})
                 return
             invite = issue_ticket(directory, address, label, replace_pending=True)
+            self.invitation(invite, 201)
+
+        def invitation(self, invite, status):
             if parent_origin:
                 invite = f"家庭消息：{parent_origin}\n{invite}"
-            self.respond(201, {"invitation": f"孩子名字：{child_name}\n{invite}"})
+            self.respond(status, {"invitation": f"孩子名字：{child_name}\n{invite}"})
 
         def notifications(self) -> None:
             try:

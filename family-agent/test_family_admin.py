@@ -375,3 +375,70 @@ def test_real_host_keeps_failed_turn_photo(tmp_path, monkeypatch):
     assert record.status == "failed"
     [row] = chat_messages(record, include_photos=True)
     assert row["hasPhoto"] and row["photo"] == "/9j/"
+
+
+def test_child_controls_reopen_only_pending_then_delete_family(tmp_path):
+    from handoffs import Handoffs
+    from ticket import address_revoked, read_tickets
+
+    storage = SessionStorage(tmp_path / "sessions.jsonl")
+    token = "test-token"
+    handler = handler_for(tmp_path, "0x" + "33" * 32, token, storage, "小雨", "https://test.invalid")
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def call(path="", data=None, status=200, secret=token):
+            conn = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            try:
+                conn.request("POST" if data is not None else "GET", "/family" + path,
+                             json.dumps(data) if data is not None else None,
+                             {"Authorization": f"Bearer {secret}", "Content-Type": "application/json"})
+                response = conn.getresponse()
+                assert response.status == status
+                return json.load(response)
+            finally:
+                conn.close()
+
+        try:
+            first = call("/invitations", {"label": "Mom"}, 201)
+            pending = call()["members"][0]["id"]
+            call("/invitations", {"label": "Dad"}, 201)
+            call("/revoke", {"id": call()["members"][1]["id"]})
+            call("/invitation", {"id": pending}, 401, "other")
+            assert call("/invitation", {"id": pending}) == first
+            assert "#WC1." not in json.dumps(call())
+            with edit_tickets(tmp_path) as tickets:
+                next(iter(tickets.values())).update(address="parent", used_at=1)
+            call("/invitation", {"id": pending}, 404)
+            call("/invitations", {"label": "Mom"}, 201)
+            replacement = call()["members"][0]["pendingID"]
+            assert call("/invitation", {"id": replacement}) != first
+            for owner in ("parent", "other", "parent"):
+                storage.save(Session(session_id=owner, status="complete", prompt=owner,
+                                     session={"requester": {"address": owner}}))
+            replies = ChildMessages(tmp_path)
+            replies.send("parent", str(uuid4()), "secret")
+            inbox = Handoffs(tmp_path)
+            inbox.add("parent", "private")
+            inbox.device("a" * 64, True)
+            confirm = {"confirm": "delete-family-data"}
+            call("/delete-data", confirm, 401, "bad")
+            call("/delete-data", {}, 400)
+            assert replies.list("parent") and inbox.pending()
+            assert call("/delete-data", confirm) == {"deleted": True}
+            assert call("/delete-data", confirm) == {"deleted": True}
+            assert not call()["members"]
+            assert not replies.list("parent") and not inbox.pending()
+            with inbox.connect() as db:
+                assert not db.execute("SELECT * FROM devices").fetchall()
+            assert address_revoked(tmp_path, "parent")
+            assert "parent" not in storage.path.read_text()
+            assert storage.get("other")
+            assert "Mom" not in json.dumps(read_tickets(tmp_path))
+            call("/invitation", {"id": replacement}, 404)
+            call("/invitations", {"label": "Mom"}, 201)
+            assert len(call()["members"]) == 1
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
