@@ -71,6 +71,21 @@ def require_current_pairing(agent):
     current_parent.set(requester)
 
 
+class FamilyAgent(Agent):
+    def input(self, prompt, *args, **kwargs):
+        try:
+            return super().input(prompt, *args, **kwargs)
+        except Exception:
+            # The Host saves a failed prompt as plain text. Keep its photo out of
+            # future model context but available to the authenticated family reader.
+            session = kwargs.get("session")
+            images = kwargs.get("images")
+            if session and images and isinstance(images[0], str) and len(images[0]) <= 1_400_000:
+                index = len(session.get("messages", []))
+                session.setdefault("family_photos", {})[f"msg-{index}"] = images[0]
+            raise
+
+
 def build_agent():
     from child import tell_child as notify_mac
     from rem import recent_sessions, search_notebook, show_page
@@ -113,7 +128,7 @@ def build_agent():
             "需要转告时先调用 tell_child，只有工具成功才说已经帮忙转告。\n\n"
             f"孩子授权的语气说明：\n{style}"
         )
-    return Agent("家人" if style_path else "小乐", system_prompt=skill,
+    return FamilyAgent("家人" if style_path else "小乐", system_prompt=skill,
                  tools=[transcribe_voice, recent_sessions, show_page, search_notebook, tell_child],
                  on_events=[before_llm(require_current_pairing), refresh_prompt])
 
