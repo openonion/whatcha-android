@@ -75,24 +75,47 @@ def require_current_pairing(agent):
 class FamilyAgent(Agent):
     def input(self, prompt, *args, **kwargs):
         session = kwargs.get("session")
-        if session:
-            # A prompt-only checkpoint leaves the next message index unused.
-            # Retire that photo before another turn can claim the same slot.
-            key = f"msg-{len(session.get('messages', []))}"
+        if isinstance(session, dict):
+            # New Hosts append a user row after input raises. Only archive the
+            # previous prompt if the Host left its message slot unoccupied.
+            index = len(session.get("messages", []))
+            key = f"msg-{index}"
+            pending = session.pop("family_failed_prompt", None)
+            archived = {"index": index}
+            if isinstance(pending, dict) and pending.get("index") == index:
+                archived.update(text=pending.get("text"), at=pending.get("at"))
+            voices = session.setdefault("family_voices", {})
+            if key in voices:
+                saved = f"saved-photo-{len(session.get('family_photo_history', []))}"
+                voices[saved] = voices.pop(key)
+                archived["voice"] = True
             photos = session.get("family_photos")
             if isinstance(photos, dict) and key in photos:
-                session.setdefault("family_photo_history", []).append({
-                    "url": photos.pop(key), "index": len(session.get("messages", []))
-                })
+                archived["url"] = photos.pop(key)
+            if archived.get("text") or "voice" in archived or "url" in archived:
+                session.setdefault("family_photo_history", []).append(archived)
+            files = kwargs.get("files") or []
+            if files and isinstance(files[0], dict):
+                audio = files[0].get("data")
+                if isinstance(audio, str) and audio.startswith("data:audio/mp4;base64,") and len(audio) <= 1_400_000:
+                    voices[key] = audio
         try:
             return super().input(prompt, *args, **kwargs)
         except Exception as error:
             # The Host saves a failed prompt as plain text. Keep its photo out of
             # future model context but available to the authenticated family reader.
             images = kwargs.get("images")
-            if session and images and isinstance(images[0], str) and len(images[0]) <= 1_400_000:
+            if isinstance(session, dict):
+                # Preserve this checkpoint over an id-only reconnect, even when
+                # the Host doesn't advance its turn counter after an error.
+                now = time.time()
+                session["updated"] = now
                 index = len(session.get("messages", []))
-                session.setdefault("family_photos", {})[f"msg-{index}"] = images[0]
+                session["family_failed_prompt"] = {
+                    "index": index, "text": prompt, "at": int(now * 1000)
+                }
+                if images and isinstance(images[0], str) and len(images[0]) <= 1_400_000:
+                    session.setdefault("family_photos", {})[f"msg-{index}"] = images[0]
             # The Host redacts unexpected exceptions. Only disclose a fixed account state.
             if isinstance(error, InsufficientCreditsError) or getattr(error, "status_code", None) == 402:
                 from connectonion.network.host.session.mode import ModeTransactionError

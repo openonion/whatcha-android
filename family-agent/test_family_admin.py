@@ -144,9 +144,10 @@ def test_direct_messages_are_idempotent_persistent_and_visible_only_to_recipient
             response = connection.getresponse()
             return response.status, json.load(response)
 
-        def send(text):
-            connection.request("POST", "/family/child-messages",
-                               json.dumps({"id": message_id, "parent": parent, "text": text}),
+        def send(text, media=None):
+            endpoint = "/family/child-media" if media else "/family/child-messages"
+            connection.request("POST", endpoint,
+                               json.dumps({"id": message_id, "parent": parent, "text": text, "media": media}),
                                {"Authorization": "Bearer admin"})
             result = connection.getresponse()
             result.read()
@@ -165,6 +166,16 @@ def test_direct_messages_are_idempotent_persistent_and_visible_only_to_recipient
             assert get_after(0, stranger)[0] == 403
             assert get_after(0, timestamp=1)[0] == 401
             assert ChildMessages(tmp_path).list(parent) == [message]
+            photo = {"kind": "photo", "data": "/9j/"}
+            voice = {"kind": "voice", "data": "AAAAAGZ0eXA=", "seconds": 3}
+            message_id = str(uuid4())
+            assert send("Photo", {"kind": "photo", "data": "bad"}) == 400
+            assert send("Photo", photo) == send("Photo", photo) == 200
+            assert send("Photo", voice) == 409
+            message_id = str(uuid4())
+            assert send("Voice", voice) == 200
+            assert [row["media"] for row in get_after(message["sequence"])[1]["messages"]] == [photo, voice]
+            assert get_after(0, stranger)[0] == 403
             connection.request("POST", "/family/revoke", json.dumps({"id": parent}),
                                {"Authorization": "Bearer admin"})
             revoked = connection.getresponse()
@@ -296,7 +307,7 @@ def test_prompt_only_photo_reaches_paired_child_after_failed_turn(tmp_path, monk
         raise RuntimeError("offline")
 
     monkeypatch.setattr(Agent, "input", fail)
-    session = {"messages": [], "requester": {"address": "phone"}}
+    session = {"messages": [{"role": "system", "content": "hidden"} for _ in range(5)], "requester": {"address": "phone"}}
     with pytest.raises(RuntimeError):
         FamilyAgent.input(object.__new__(FamilyAgent), "[照片]", session=session,
                           images=["data:image/jpeg;base64,/9j/"])
@@ -318,6 +329,10 @@ def test_prompt_only_photo_reaches_paired_child_after_failed_turn(tmp_path, monk
             [photo] = body["conversations"][0]["messages"]
             assert photo["id"] == "current-prompt" and photo["hasPhoto"] and "photo" not in photo
             assert fetch("/family/photo?session=chat&id=current-prompt") == (200, {"photo": "/9j/"})
+            assert fetch("/family/photo?session=chat&id=msg-5") == (200, {"photo": "/9j/"})
+            assert fetch("/family/photo?session=chat&id=msg-4")[0] == 404
+            assert fetch("/family/photo?session=chat&id=current-prompt&mediaID=stale")[0] == 404
+            assert fetch("/family/photo?session=chat&id=current-prompt&mediaID=" + photo["mediaID"])[0] == 200
             with pytest.raises(RuntimeError):
                 FamilyAgent.input(object.__new__(FamilyAgent), "[照片]", session=session,
                                   images=["data:image/jpeg;base64,/9j/AQ=="])
@@ -325,3 +340,119 @@ def test_prompt_only_photo_reaches_paired_child_after_failed_turn(tmp_path, monk
             assert [m["photo"] for m in chat_messages(record, include_photos=True)] == ["/9j/", "/9j/AQ=="]
         finally:
             server.shutdown()
+
+def test_failed_voice_is_available_without_embedding_in_overview(monkeypatch):
+    import pytest
+    from agent import Agent, FamilyAgent
+    from family_admin import chat_messages
+
+    monkeypatch.setattr(Agent, "input", Mock(side_effect=RuntimeError("offline")))
+    session = {"messages": [], "requester": {"address": "phone"}}
+    with pytest.raises(RuntimeError):
+        FamilyAgent.input(object.__new__(FamilyAgent), "[语音 3秒]", session=session,
+                          files=[{"name": "voice.m4a", "data": "data:audio/mp4;base64,AAAAAGZ0eXA="}])
+    record = Session(session_id="chat", status="failed", prompt="[语音 3秒]", session=session)
+    [item] = chat_messages(record)
+    assert item["hasVoice"] and "voice" not in item
+    assert chat_messages(record, include_photos=True)[0]["voice"] == "AAAAAGZ0eXA="
+    session["messages"].append({"role": "user", "content": "[语音 3秒]"})
+    assert chat_messages(record)[0]["hasVoice"]
+
+
+def test_real_host_keeps_failed_turn_photo(tmp_path, monkeypatch):
+    import pytest
+    from agent import Agent, FamilyAgent
+    from connectonion.network.host.session.turn import input_handler
+    from family_admin import chat_messages
+
+    monkeypatch.setattr(Agent, "input", Mock(side_effect=RuntimeError("offline")))
+    storage = SessionStorage(tmp_path / "sessions.jsonl")
+    with pytest.raises(RuntimeError, match="offline"):
+        input_handler(lambda: object.__new__(FamilyAgent), storage, "[照片]", 3600,
+                      session={"session_id": "chat"}, requester={"address": "phone"},
+                      images=["data:image/jpeg;base64,/9j/"])
+    record = storage.get("chat")
+    assert record.status == "failed"
+    [row] = chat_messages(record, include_photos=True)
+    assert row["hasPhoto"] and row["photo"] == "/9j/"
+
+
+def test_offline_history_survives_repeated_empty_host_checkpoints(tmp_path, monkeypatch):
+    import pytest
+    from agent import Agent, FamilyAgent
+    from connectonion.network.host.session import turn
+    from family_admin import chat_messages
+
+    monkeypatch.setattr(Agent, "input", Mock(side_effect=RuntimeError("offline")))
+    storage = SessionStorage(tmp_path / "sessions.jsonl")
+
+    def send(prompt, images=None):
+        with pytest.raises(RuntimeError, match="offline"):
+            turn.input_handler(lambda: object.__new__(FamilyAgent), storage, prompt, 3600,
+                               session={"session_id": "chat"}, requester={"address": "phone"},
+                               images=images)
+        return storage.get("chat")
+
+    # Older Hosts checkpoint only Session.prompt. The phone supplies just the id.
+    with monkeypatch.context() as old:
+        old.setattr(turn, "_keep_message", lambda *_: None, raising=False)
+        send("Home?")
+        send("Home?")
+        record = send("[Photo]", ["data:image/jpeg;base64,/9j/"])
+        assert record.session["messages"] == []
+        rows = chat_messages(record, include_photos=True)
+        assert [m["text"] for m in rows] == ["Home?", "Home?", "[Photo]"]
+        assert rows[-1]["id"] == "current-prompt" and rows[-1]["hasPhoto"]
+        assert rows[-1]["photo"] == "/9j/"
+    # Upgrading to a Host which writes user rows must not duplicate the turn.
+    send("Dinner?")
+    rows = chat_messages(send("When?"), include_photos=True)
+    assert [m["text"] for m in rows] == ["Home?", "Home?", "[Photo]", "Dinner?", "When?"]
+    assert len({m["id"] for m in rows}) == 5
+    assert [m.get("photo") for m in rows] == [None, None, "/9j/", None, None]
+
+
+def test_offline_text_photo_text_photo_through_family_http(tmp_path, monkeypatch):
+    """A phone reconnects by session ID only. The Host never appends a row."""
+    import pytest
+    from agent import Agent, FamilyAgent
+    from connectonion.network.host.session import turn
+
+    monkeypatch.setattr(Agent, "input", Mock(side_effect=RuntimeError("offline")))
+    monkeypatch.setattr(turn, "_keep_message", lambda *_: None, raising=False)
+    with edit_tickets(tmp_path) as tickets:
+        tickets["accepted"] = {"address": "phone", "label": "Mom"}
+    path = tmp_path / "sessions.jsonl"
+    for prompt, jpeg in [("Home?", None), ("[照片]", "/9j/"), ("Dinner?", None), ("[照片]", "/9j/AQ==")]:
+        with pytest.raises(RuntimeError, match="offline"):
+            turn.input_handler(lambda: object.__new__(FamilyAgent), SessionStorage(path), prompt, 3600,
+                               session={"session_id": "chat"}, requester={"address": "phone"},
+                               images=["data:image/jpeg;base64," + jpeg] if jpeg else None)
+    storage = SessionStorage(path)
+    assert storage.get("chat").session["messages"] == []
+    handler = handler_for(tmp_path, "0x" + "33" * 32, "admin", storage, "Child")
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            def get(route):
+                conn = HTTPConnection(*server.server_address, timeout=5)
+                try:
+                    conn.request("GET", route, headers={"Authorization": "Bearer admin"})
+                    response = conn.getresponse()
+                    assert response.status == 200
+                    return json.load(response)
+                finally:
+                    conn.close()
+
+            [chat] = get("/family")["conversations"]
+            rows = chat["messages"]
+            assert [row["text"] for row in rows] == ["Home?", "[照片]", "Dinner?", "[照片]"]
+            assert len({row["id"] for row in rows}) == 4
+            assert all(row["at"] > 0 and "photo" not in row for row in rows)
+            photos = [row for row in rows if row.get("hasPhoto")]
+            assert [get("/family/photo?session=chat&id=" + row["id"])["photo"]
+                    for row in photos] == ["/9j/", "/9j/AQ=="]
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)

@@ -38,19 +38,23 @@ class ChildMessages:
             )""")
             db.execute("CREATE INDEX IF NOT EXISTS messages_by_parent ON messages(parent, sequence)")
 
+            if "media" not in {row["name"] for row in db.execute("PRAGMA table_info(messages)")}:
+                db.execute("ALTER TABLE messages ADD COLUMN media TEXT")
+
     def connect(self):
         db = sqlite3.connect(self.path)
         db.row_factory = sqlite3.Row
         return db
 
-    def send(self, parent: str, message_id: str, text: str) -> bool:
+    def send(self, parent: str, message_id: str, text: str, media=None) -> bool:
+        encoded = json.dumps(media, sort_keys=True) if media else None
         with closing(self.connect()) as db, db:
             db.execute(
-                "INSERT OR IGNORE INTO messages(id, parent, text, at) VALUES (?, ?, ?, ?)",
-                (message_id, parent, text, time.time_ns() // 1_000_000),
+                "INSERT OR IGNORE INTO messages(id, parent, text, at, media) VALUES (?, ?, ?, ?, ?)",
+                (message_id, parent, text, time.time_ns() // 1_000_000, encoded),
             )
-            record = db.execute("SELECT parent, text FROM messages WHERE id = ?", (message_id,)).fetchone()
-            return (record["parent"], record["text"]) == (parent, text)
+            record = db.execute("SELECT parent, text, media FROM messages WHERE id = ?", (message_id,)).fetchone()
+            return (record["parent"], record["text"], record["media"]) == (parent, text, encoded)
 
     def add_previews(self, members: list[dict]) -> None:
         # Use the parent/sequence index and never put sent messages in Host history.
@@ -67,10 +71,46 @@ class ChildMessages:
 
     def list(self, parent: str, after: int = 0) -> list[dict]:
         with closing(self.connect()) as db:
-            return [dict(row) for row in db.execute(
-                "SELECT id, sequence, text, at FROM messages WHERE parent = ? AND sequence > ? "
+            page = []
+            size = 0
+            for row in db.execute(
+                "SELECT id, sequence, text, at, media FROM messages WHERE parent = ? AND sequence > ? "
                 "ORDER BY sequence LIMIT 100", (parent, after)
-            )]
+            ):
+                message = dict(row)
+                media = message.pop("media")
+                if media:
+                    message["media"] = json.loads(media)
+                    size += len(media)
+                page.append(message)
+                if size >= 2_000_000:
+                    break
+            return page
+
+
+def voice_content(url):
+    prefix = "data:audio/mp4;base64,"
+    if not isinstance(url, str) or not url.startswith(prefix) or len(url) > 1_400_000:
+        return None
+    encoded = url[len(prefix):]
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        return None
+    return encoded if data[4:8] == b"ftyp" else None
+
+
+def checked_media(media):
+    if not isinstance(media, dict) or not isinstance(media.get("data"), str):
+        raise ValueError
+    data = media["data"]
+    if media.get("kind") == "photo" and photo_content("data:image/jpeg;base64," + data):
+        return {"kind": "photo", "data": data}
+    seconds = media.get("seconds")
+    if (media.get("kind") == "voice" and type(seconds) is int and 1 <= seconds <= 30
+            and voice_content("data:audio/mp4;base64," + data)):
+        return {"kind": "voice", "data": data, "seconds": seconds}
+    raise ValueError
 
 
 def paired_addresses(directory: Path) -> set[str]:
@@ -175,24 +215,54 @@ def chat_messages(session, *, include_photos=False):
         for number, archived in enumerate(history):
             if not isinstance(archived, dict) or not isinstance(archived.get("index"), int):
                 continue
-            if photo := photo_content(archived.get("url")):
+            photo = photo_content(archived.get("url"))
+            text = archived.get("text")
+            if photo or archived.get("voice") or (isinstance(text, str) and text):
                 position = next((i for i, row in enumerate(messages)
                                  if row["id"].startswith("msg-") and row["id"][4:].isdigit()
                                  and int(row["id"][4:]) >= archived["index"]), len(messages))
-                messages.insert(position, {"id": f"saved-photo-{number}", "sender": "user",
-                                           "text": "[照片]", "hasPhoto": True,
-                                           **({"photo": photo} if include_photos else {})})
+                saved = {"id": f"saved-photo-{number}", "sender": "user", "text": "[语音]"}
+                if photo:
+                    saved.update(text="[照片]", hasPhoto=True)
+                    if include_photos:
+                        saved["photo"] = photo
+                if isinstance(text, str) and text:
+                    saved["text"] = text
+                if type(archived.get("at")) is int:
+                    saved["at"] = archived["at"]
+                messages.insert(position, saved)
     # Some Host versions checkpoint only the current prompt on a failed turn.
     if session.status in ("failed", "running", "interrupted") and session.prompt:
         # Older Hosts persist the prompt but never append the text-only user row.
         # Only the next slot belongs to it. Never borrow a previous turn's image.
         key = f"msg-{len(payload.get('messages', []))}"
         photo = photo_content(photos.get(key)) if isinstance(photos, dict) else None
+        pending = payload.get("family_failed_prompt")
+        checkpoint = (isinstance(pending, dict) and pending.get("index") == len(payload.get("messages", []))
+                      and pending.get("text") == session.prompt)
         if photo:
             messages.append({"id": "current-prompt", "sender": "user", "text": session.prompt,
                              "hasPhoto": True, **({"photo": photo} if include_photos else {})})
-        elif not messages or messages[-1]["sender"] != "user" or messages[-1]["text"] != session.prompt:
+        elif (checkpoint or (isinstance(payload.get("family_voices"), dict) and key in payload["family_voices"])
+              or not messages or messages[-1]["sender"] != "user" or messages[-1]["text"] != session.prompt):
             messages.append({"id": "current-prompt", "sender": "user", "text": session.prompt})
+        if checkpoint and type(pending.get("at")) is int:
+            messages[-1]["at"] = pending["at"]
+    voices = payload.get("family_voices") or {}
+    for message in messages:
+        if message["sender"] != "user":
+            continue
+        key = message["id"]
+        if key == "current-prompt":
+            key = f"msg-{len(payload.get('messages', []))}"
+            if isinstance(photos, dict) and (photo := photo_content(photos.get(key))):
+                message["mediaID"] = hashlib.sha256(photo.encode()).hexdigest()
+        if isinstance(voices, dict) and (voice := voice_content(voices.get(key))):
+            message["hasVoice"] = True
+            if include_photos:
+                message["voice"] = voice
+            if message["id"] == "current-prompt":
+                message["mediaID"] = hashlib.sha256(voice.encode()).hexdigest()
     return messages
 
 
@@ -263,13 +333,22 @@ def handler_for(directory: Path, address: str, token: str, storage: SessionStora
                 return
             if not self.authorized():
                 return
-            if path.path == "/family/photo":
+            if path.path in ("/family/photo", "/family/voice"):
+                kind = path.path.rsplit("/", 1)[1]
                 params = parse_qs(path.query)
                 record = storage.get(params.get("session", [""])[0])
                 if record and session_owner(record) in paired_addresses(directory):
+                    requested = params.get("id", [None])[0]
+                    revision = params.get("mediaID", [None])[0]
+                    # A failed prompt can occupy the next slot without a messages row.
+                    # Alias only that slot, never an earlier attachment.
+                    next_slot = f"msg-{len((record.session or {}).get('messages', []))}"
                     for item in chat_messages(record, include_photos=True):
-                        if item["id"] == params.get("id", [None])[0] and item.get("photo"):
-                            self.respond(200, {"photo": item["photo"]})
+                        alias = item["id"] == "current-prompt" and requested == next_slot
+                        if (item["id"] == requested or alias) and item.get(kind):
+                            if revision and revision != item.get("mediaID"):
+                                break
+                            self.respond(200, {kind: item[kind]})
                             return
                 self.respond(404, {"error": "Photo unavailable"})
                 return
@@ -330,7 +409,7 @@ def handler_for(directory: Path, address: str, token: str, storage: SessionStora
         def do_POST(self) -> None:
             if not self.authorized():
                 return
-            if self.path == "/family/child-messages":
+            if self.path in ("/family/child-messages", "/family/child-media"):
                 self.send_message()
                 return
             if self.path == "/family/revoke":
@@ -402,7 +481,9 @@ def handler_for(directory: Path, address: str, token: str, storage: SessionStora
 
         def send_message(self) -> None:
             try:
-                body = self.json_body(24576)
+                has_media = self.path == "/family/child-media"
+                body = self.json_body(1_450_000 if has_media else 24576)
+                media = checked_media(body.get("media")) if has_media else None
                 parent, message_id, text = (body.get(field) for field in ("parent", "id", "text"))
                 if not all(isinstance(value, str) for value in (parent, message_id, text)):
                     raise ValueError
@@ -416,7 +497,7 @@ def handler_for(directory: Path, address: str, token: str, storage: SessionStora
             if parent not in paired_addresses(directory):
                 self.respond(404, {"error": "Unknown family member"})
                 return
-            if not child_messages.send(parent, message_id, text):
+            if not child_messages.send(parent, message_id, text, media):
                 self.respond(409, {"error": "Message ID already used"})
                 return
             self.respond(200, {"id": message_id})
