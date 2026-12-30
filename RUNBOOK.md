@@ -135,3 +135,11 @@ The parent reads these aloud during the call script; write them down with the ã€
 ## What is never committed
 
 `family-agent/.env`, `family-agent/.co/*` except `host.yaml` (keys, contacts, `session_results.jsonl`, uploads, logs), `*.apk`, the agent's address, and the parents' or the child's real names. `.gitignore` already covers the files; the address and names are on you.
+
+### Child data controls
+
+Update both the family host and the admin service together before using the new iPhone controls. The administrative POST /family/invitation accepts a pending ticket digest and returns the existing invitation only while usable. Do not log request bodies, responses or bearer tokens.
+
+After explicit confirmation POST /family/delete-data revokes managed family pairings and removes ordinary invitations, family-owned session checkpoints (including attachments), direct replies, handoffs and notification registrations. It keeps deny-only address fingerprints so previously trusted phones stay revoked. It does not remove the operatorâ€™s host credentials, contacts, reusable test tickets, unrelated sessions, shared REM, external backups or copies already delivered to other phones. Rotate an exposed admin token separately. Use a dedicated family service.
+
+If an active turn or a storage error prevents completion the app must not claim success. Pairing revocation can already have taken effect. Let active requests finish, check disk access and retry. Do not restore old ticket files over the revocations.
