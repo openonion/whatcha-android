@@ -4,6 +4,7 @@ import argparse
 import base64
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import json
 from pathlib import Path
 import secrets
@@ -35,24 +36,47 @@ def edit_tickets(co_dir):
 
 
 def ticket_available(record, now):
+    if record.get("revoked_at"):
+        return False
     unused = record.get("reusable") or record["used_at"] is None
-    return not record.get("revoked_at") and unused and 0 <= now - record["created_at"] < TICKET_SECONDS
+    return unused and 0 <= now - record["created_at"] < TICKET_SECONDS
+
+
+def revoked_key(address):
+    return "revoked-" + hashlib.sha256(address.encode()).hexdigest()
 
 
 def address_revoked(co_dir, address):
-    matches = [record for record in read_tickets(co_dir).values()
+    tickets = read_tickets(co_dir)
+    matches = [record for record in tickets.values()
                if record.get("address") == address and not record.get("reusable")]
-    return bool(matches) and all(record.get("revoked_at") for record in matches)
+    return all(record.get("revoked_at") for record in matches) if matches else revoked_key(address) in tickets
 
 
-def issue_ticket(co_dir, address, label, reusable=False):
+def issue_ticket(co_dir, address, label, reusable=False, *, replace_pending=False, no_ai=False):
     agent = bytes.fromhex(address.removeprefix("0x"))
     if len(agent) != 32:
         raise ValueError("agent address must contain 32 bytes")
     token = secrets.token_bytes(12)
     code = base64.urlsafe_b64encode(token).decode().rstrip("=")
     with edit_tickets(co_dir) as records:
-        records[code] = {"label": label, "created_at": time.time(), "used_at": None, "reusable": reusable}
+        now = time.time()
+        if replace_pending and not reusable:
+            for record in records.values():
+                if (not record.get("revoked_at") and not record.get("address") and not record.get("reusable")
+                        and record["label"].strip() == label and ticket_available(record, now)):
+                    record["revoked_at"] = now
+        records[code] = {"label": label, "created_at": now, "used_at": None, "reusable": reusable}
+        if no_ai:
+            records[code]["no_ai"] = True
+    return format_ticket(address, code)
+
+
+def format_ticket(address, code):
+    agent = bytes.fromhex(address.removeprefix("0x"))
+    token = base64.urlsafe_b64decode(code + "=" * (-len(code) % 4))
+    if len(token) != 12 or len(agent) != 32:
+        raise ValueError("invalid family invitation")
     payload = base64.urlsafe_b64encode(agent + token).decode().rstrip("=")
     return f"「在干嘛」家人口令 #WC1.{payload}#\n长按这条消息，点「复制」，再打开「在干嘛」"
 

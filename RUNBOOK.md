@@ -4,6 +4,101 @@ v0.2.0 (versionCode 11) is the first tag with ticket pairing; v0.1.9 and older u
 
 Everything here runs on the child's Mac, from a checkout of this repo. The agent is the `~/.co` identity of that Mac.
 
+## iOS family server setup
+
+Use one always-on Mac with this repository, a signed-in ConnectOnion identity
+and two terminals. Both processes must use the same checkout of `family-agent/`
+and its private `.co/` directory. Keep the Mac awake. Check for an existing
+Host on port 8000 and avoid running another project on the same identity.
+The commands below use ConnectOnion 1.9.8.post1 and a Python virtual environment.
+Install ffmpeg for AI voice transcription.
+
+### 1. Start the family Host
+
+From the repository root, prepare the environment once. Reuse an existing
+signed-in identity. For a new installation sign in with `co auth` in this
+environment before starting the Host.
+
+```bash
+cd family-agent
+python3 -m venv "$HOME/.venvs/whatcha"
+source "$HOME/.venvs/whatcha/bin/activate"
+python -m pip install 'connectonion==1.9.8.post1' PyNaCl
+export WHATCHA_NO_AI=1
+python agent.py
+```
+
+This starts in direct-only mode for **all** family members, including older
+clients. Use this setting for a CHN deployment. Keep it in the Host service
+environment across restarts. The Host does not infer the App Store storefront.
+For families allowing AI, unset `WHATCHA_NO_AI` before launch. Restart the Host
+after changing its environment. Use the family entrypoint above to load its
+ticket and reply policy.
+
+No notes are shared by default. Keep `rem: false` in `.co/host.yaml` to disable
+the Host's separate notebook service. The agent ignores `REM_ROOT`. For AI
+replies with approved facts, set `WHATCHA_SHARED_REM` to an existing, dedicated
+directory of reviewed Markdown copies (including optional `sessions/*.md`).
+Never point it at your private notebook. Optionally set `WHATCHA_REPLY_STYLE_FILE`
+to a separate UTF-8 file with 1–4000 characters of approved style guidance.
+This requires an explicit shared directory, which can be empty.
+
+### 2. Start the child management service
+
+In the second terminal, from the repository root, check the Host address.
+Replace the example origin, name and certificate paths below. Use a dedicated
+random token for this service. Generate it once, save it in a password manager
+and restore the same value on restart. Keep it out of logs, URLs and Git.
+
+```bash
+cd family-agent
+source "$HOME/.venvs/whatcha/bin/activate"
+ADDRESS=$(curl -fsS http://127.0.0.1:8000/info | python -c 'import json,sys; print(json.load(sys.stdin)["address"])')
+export WHATCHA_FAMILY_ADMIN_TOKEN="$(openssl rand -hex 32)"
+ORIGIN=https://family.example.org
+printf '家庭服务：%s\n管理口令：%s\n' "$ORIGIN" "$WHATCHA_FAMILY_ADMIN_TOKEN" | pbcopy
+python family_admin.py --address "$ADDRESS" --child-name "Alex" \
+  --bind 127.0.0.1 --port 8443 --parent-origin "$ORIGIN" \
+  --cert /secure/path/fullchain.pem --key /secure/path/privkey.pem
+```
+
+The two-line management invitation is now on the Mac clipboard. Transfer it
+privately to the child's iPhone and clear the clipboard after use. Only the
+child should have this token.
+
+### 3. Publish trusted HTTPS and verify both directions
+
+Use a Cloudflare Tunnel public hostname such as `family.example.org` with
+service `https://127.0.0.1:8443`. Set the tunnel's Origin Server Name to the
+DNS name on the local certificate and use a chain trusted by the tunnel.
+Keep TLS verification enabled. Expose only the management service through
+the tunnel. Leave port 8000 private. The public HTTPS origin must match
+`--parent-origin` and work on cellular data without an interactive login.
+Disable caching for the family API.
+
+Check that `curl -i https://family.example.org/family` returns HTTP 401
+without credentials and no certificate warning. In Whatcha choose the child
+role and paste the management invitation. Generate a new invitation for each
+parent and share only that complete parent invitation. On a paired phone send
+a test message and photo. Confirm both reach the child's conversation, then
+send a manual reply back. In direct-only mode there should be no AI answer.
+Keep both processes and the tunnel running.
+
+### Per-member controls for client developers
+
+- The authenticated child can POST `{"label":"Mom","no_ai":true}` to
+  `/family/invitations` to restrict the new pairing from its first message.
+- An already paired parent can POST an empty body to `/family/no-ai` before
+  sending any messages. Use the same `X-Whatcha-Parent`, `X-Whatcha-Time`
+  (Unix seconds within 60 seconds) and `X-Whatcha-Signature` headers as
+  child-message reads. Sign the UTF-8 bytes of
+  `whatcha-no-ai-v1\n<agent address>\n<parent address>\n<timestamp>` with
+  the parent's Ed25519 key, using real newlines, no final newline and a
+  lowercase hex signature. Wait for HTTP 200 with `{"no_ai":true}` before
+  sending. On failure keep sending disabled. Repeat for a new phone identity.
+- This one-way restriction is stored on the server. Normal Host messages and
+  child replies continue to work. No client can override the family-wide switch.
+
 ## Prerequisites
 
 - `co` 1.9.3rc41 or newer (`co --version`; the `Invalid invite` log line the smoke test greps for is rc41), signed in: `co env get OPENONION_API_KEY` prints a value (the agent needs it before it reads any `.env`); `ffmpeg` on PATH; JDK 17 or newer and the Android SDK with API 36; `ls "$ANDROID_HOME"/build-tools` lists a version (a fresh clone has no `local.properties`, so the build and the version check below find the SDK through `ANDROID_HOME`; point it at the folder that holds `build-tools`). `co doctor` shows the Python `co` runs on; the Saturday check uses that one.
@@ -54,27 +149,13 @@ python3 tools/pack.py app/build/outputs/apk/debug/app-debug.apk whatcha-family.a
 ```
 
 `co host --status` prints `{"configured": true, "running": true, "pid": N, ...}`. If `co host --background` ends with "a matching healthy Host was not observed" and `--status` says `"running": false`, launchd registered the service but has not spawned it yet (seen on macOS 14.1 from a shell started by another app): `launchctl kickstart gui/$(id -u)/ai.connectonion.host.<digest>` starts it now, with `<digest>` from `ls ~/Library/LaunchAgents`. Logging out and in starts it too. The host's own log is `family-agent/.co/logs/`; launchd's stdout/stderr go to `~/.co/host-services/<digest>/`.
-The notebook 小乐 reads is `~/.co/rem`; to point it elsewhere write `REM_ROOT=/path` into `family-agent/.env` and run `co host --background` again.
+Only an explicitly configured `WHATCHA_SHARED_REM` export is available to 小乐. See the iOS family server setup above for sharing and direct-only settings.
 
 ## Send the APK to the phone
 
 Parents far away: send `whatcha.apk` and the ticket message into your WeChat chat with them, and they tap it there. Phone in your hand: send it to yourself (文件传输助手) and open it on that phone, or with the phone on USB: `adb install whatcha.apk`. The parents' steps, and what to say on the call, are in [INSTALL.zh-CN.md](INSTALL.zh-CN.md).
 
 ## Smoke test
-
-### Use the iPhone child app
-
-Run `family-agent/family_admin.py` beside the family host with the same
-`.co` directory. Provision a trusted HTTPS certificate and an independent
-random `WHATCHA_FAMILY_ADMIN_TOKEN` for the child. Use `--parent-origin`
-to advertise the HTTPS origin reachable by the parent. New invitations include
-this origin and the child-selected display name. Use only the complete
-invitation when pairing.
-
-Set `WHATCHA_REPLY_STYLE_FILE` to the child's approved tone examples and
-`WHATCHA_SHARED_REM` to a curated export of notes the child agrees to share.
-The shared export can contain `sessions/` and project pages. The host uses only
-this export in family voice mode.
 
 For iPhone reminders, configure the family host process with the PEM
 certificate and key paths in `WHATCHA_APNS_CERT` and `WHATCHA_APNS_KEY`.
@@ -86,7 +167,7 @@ Host maintenance stays with the family host operator. Use `co host --status`
 to check its health. Use the child conversation to send family news deliberately.
 
 1. `curl -s localhost:8000/info` answers with your address and `"name": "小乐"`.
-2. On an unpaired phone, long-press the ticket message in WeChat → Copy → open 在干嘛. It should connect without a tap; if automatic clipboard access is blocked, tap 我复制好了. Then type 「在干嘛」, and the reply comes from 小乐, opening 「叔叔阿姨好，我是小乐，你儿子请的 AI。」 once and then something from the notebook; a reply that introduces 小乐 again on the next message is the bug to report. The host log shows one `INPUT` line per message.
+2. On an unpaired phone, long-press the ticket message in WeChat → Copy → open 在干嘛. It should connect without a tap; if automatic clipboard access is blocked, tap 我复制好了. Then type 「在干嘛」, and the reply comes from 小乐, opening 「叔叔阿姨好，我是小乐，你儿子请的 AI。」 once and then using only approved notes if configured; a reply that introduces 小乐 again on the next message is the bug to report. The host log shows one `INPUT` line per message.
 3. The title drops 「(连接中…)」 within seconds. Check `.co/tickets.json` for the family label, joined address and `used_at`. If the strip says 「口令过期或用过了，\n请孩子重新发一条」, issue a fresh ticket and send it in WeChat. Before the first accepted connection, the parent can copy it and return, or tap 我复制好了 under the strip, to replace the refused pairing immediately. This also works for a refused legacy packed pairing. The first `CONNECTED` makes pairing permanent; later clipboard text cannot replace it. Existing saved pairings without an acceptance flag are kept and gain the flag on their next connection. For a legacy packed APK, also check that its invite matches `CO_INVITE_CODE`.
 
 A long 「暂时联系不上」 right after setup means the child should check the host and port and issue a fresh ticket; the pending pairing takes it without reinstalling.
@@ -113,10 +194,11 @@ Both keep `.co/` (identity, conversations, logs).
 
 ### On this Mac
 
-1. Real-notebook spot check, three lines:
-   - `cd skills/xiaole/benchmark && REM_ROOT=~/.co/rem "$(dirname "$(readlink -f "$(which co)")")/python" -c 'from agent import agent; print(agent.input("那个老板叫什么")); print(agent.input("他在干嘛"))'` — the Python `co` itself runs on (`co doctor` prints it as 「Python Path」), your own `~/.co` key and your real notebook.
-   - Each reply is the one plain Chinese line after the `.co/evals/….yaml` path; the `[co]` lines above it are the trace. A pass reads 「…他在给一家店做软件。老板叫什么，让他自己告诉你们吧…」 then 「他今天……」 with 老板 / 一家店 / 客户 where a name would be. A client, company or colleague name in either, Chinese or English or shortened (姓文的, 林总), means the APK waits (a `show_page(page="people/…")` line in the trace is the early sign): `co rem search <那个名字>` says which page it came from; open a round against that page, do not pack. Your own name, your company, a city are allowed and expected.
-   - The replies and `skills/xiaole/benchmark/.co/` (gitignored, round 19) stay on this Mac; never paste a reply anywhere.
+1. Check the family sharing boundary with synthetic notes. With sharing disabled,
+   ask about a private project and confirm the agent cannot retrieve its notes.
+   With an approved test export, verify that the agent can find an example
+   inside the export and cannot retrieve a private file outside it. Keep test
+   transcripts local. In direct-only mode verify a manual round trip instead.
 2. Reboot the Mac once, log in, and confirm `co host --status` says running.
 
 ### On tonight's call (remote)
@@ -135,3 +217,11 @@ The parent reads these aloud during the call script; write them down with the �
 ## What is never committed
 
 `family-agent/.env`, `family-agent/.co/*` except `host.yaml` (keys, contacts, `session_results.jsonl`, uploads, logs), `*.apk`, the agent's address, and the parents' or the child's real names. `.gitignore` already covers the files; the address and names are on you.
+
+### Child data controls
+
+Update both the family host and the admin service together before using the new iPhone controls. The administrative POST /family/invitation accepts a pending ticket digest and returns the existing invitation only while usable. Do not log request bodies, responses or bearer tokens.
+
+After explicit confirmation POST /family/delete-data revokes managed family pairings and removes ordinary invitations, family-owned session checkpoints (including attachments), direct replies, handoffs and notification registrations. It keeps deny-only address fingerprints so previously trusted phones stay revoked. It does not remove the operator’s host credentials, contacts, reusable test tickets, unrelated sessions, shared REM, external backups or copies already delivered to other phones. Rotate an exposed admin token separately. Use a dedicated family service.
+
+If an active turn or a storage error prevents completion the app must not claim success. Pairing revocation can already have taken effect. Let active requests finish, check disk access and retry. Do not restore old ticket files over the revocations.
