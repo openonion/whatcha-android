@@ -290,3 +290,17 @@ def test_command_refuses_without_any_key(family, tmp_path, monkeypatch, capsys):
     assert "No agent key found" in output.err
     assert output.out == ""
     assert not (co_dir / "tickets.json").exists()
+
+
+def test_direct_invitation_survives_pairing_and_skips_trust_model(family, monkeypatch):
+    from agent import direct_only, TrustAgent
+
+    directory, trust, ticket = family
+    monkeypatch.delenv("WHATCHA_NO_AI", raising=False)
+    ticket.issue_ticket(directory, ADDRESS, "Mom", no_ai=True)
+    code, = ticket.read_tickets(directory)
+    assert trust.verify_invite(CLIENT, code)
+    assert direct_only(directory, CLIENT)
+    assert not direct_only(directory, OTHER)
+    monkeypatch.setattr(TrustAgent, "_llm_decide", lambda *_: pytest.fail("unexpected model call"))
+    assert not trust._llm_decide(CLIENT, {}).allow

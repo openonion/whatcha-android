@@ -432,19 +432,17 @@ def handler_for(directory: Path, address: str, token: str, storage: SessionStora
             overview["handoffs"] = [item for item in handoffs.pending() if item["parent"] in paired]
             self.respond(200, overview)
 
-        def read_messages(self, path) -> None:
+        def verified_parent(self, proof, suffix=""):
             parent = self.headers.get("X-Whatcha-Parent", "")
             timestamp = self.headers.get("X-Whatcha-Time", "")
             signature = self.headers.get("X-Whatcha-Signature", "")
             try:
-                after = int(parse_qs(path.query, strict_parsing=True)["after"][0])
                 if (not re.fullmatch(r"0x[0-9a-f]{64}", parent)
                         or not re.fullmatch(r"[0-9a-f]{128}", signature)
                         or not re.fullmatch(r"[0-9]{1,12}", timestamp)
-                        or abs(time.time() - int(timestamp)) > 60
-                        or not 0 <= after < 2**63):
+                        or abs(time.time() - int(timestamp)) > 60):
                     raise ValueError
-                signed = f"whatcha-child-messages-v1\n{address}\n{parent}\n{timestamp}\n{after}"
+                signed = f"{proof}\n{address}\n{parent}\n{timestamp}{suffix}"
                 VerifyKey(bytes.fromhex(parent[2:])).verify(signed.encode(), bytes.fromhex(signature))
             except (ValueError, KeyError, BadSignatureError):
                 self.respond(401, {"error": "Invalid parent proof"})
@@ -452,7 +450,29 @@ def handler_for(directory: Path, address: str, token: str, storage: SessionStora
             if parent not in paired_addresses(directory):
                 self.respond(403, {"revoked": address_revoked(directory, parent)})
                 return
-            self.respond(200, {"messages": child_messages.list(parent, after)})
+            return parent
+
+        def read_messages(self, path) -> None:
+            try:
+                after = int(parse_qs(path.query, strict_parsing=True)["after"][0])
+                if not 0 <= after < 2**63:
+                    raise ValueError
+            except (ValueError, KeyError):
+                self.respond(401, {"error": "Invalid parent proof"})
+                return
+            parent = self.verified_parent("whatcha-child-messages-v1", f"\n{after}")
+            if parent:
+                self.respond(200, {"messages": child_messages.list(parent, after)})
+
+        def disable_ai(self):
+            parent = self.verified_parent("whatcha-no-ai-v1")
+            if not parent:
+                return
+            with edit_tickets(directory) as tickets:
+                for record in tickets.values():
+                    if record.get("address") == parent and not record.get("revoked_at"):
+                        record["no_ai"] = True
+            self.respond(200, {"no_ai": True})
 
         def json_body(self, limit: int) -> dict:
             length = int(self.headers.get("Content-Length", "0"))
@@ -464,6 +484,10 @@ def handler_for(directory: Path, address: str, token: str, storage: SessionStora
             return body
 
         def do_POST(self) -> None:
+            if self.path == "/family/no-ai":
+                with mutations:
+                    self.disable_ai()
+                return
             if not self.authorized():
                 return
             with mutations:
@@ -521,8 +545,10 @@ def handler_for(directory: Path, address: str, token: str, storage: SessionStora
                 self.respond(404, {"error": "Not found"})
                 return
             try:
-                label = self.json_body(1024).get("label")
-                if not isinstance(label, str):
+                body = self.json_body(1024)
+                label = body.get("label")
+                no_ai = body.get("no_ai", False)
+                if not isinstance(label, str) or not isinstance(no_ai, bool):
                     raise ValueError
                 label = label.strip()
                 if not 0 < len(label) <= 40 or not label.isprintable():
@@ -530,7 +556,7 @@ def handler_for(directory: Path, address: str, token: str, storage: SessionStora
             except (ValueError, UnicodeError):
                 self.respond(400, {"error": "Invalid family label"})
                 return
-            invite = issue_ticket(directory, address, label, replace_pending=True)
+            invite = issue_ticket(directory, address, label, replace_pending=True, no_ai=no_ai)
             self.invitation(invite, 201)
 
         def invitation(self, invite, status):

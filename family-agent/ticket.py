@@ -53,7 +53,7 @@ def address_revoked(co_dir, address):
     return all(record.get("revoked_at") for record in matches) if matches else revoked_key(address) in tickets
 
 
-def issue_ticket(co_dir, address, label, reusable=False, *, replace_pending=False):
+def issue_ticket(co_dir, address, label, reusable=False, *, replace_pending=False, no_ai=False):
     agent = bytes.fromhex(address.removeprefix("0x"))
     if len(agent) != 32:
         raise ValueError("agent address must contain 32 bytes")
@@ -67,6 +67,8 @@ def issue_ticket(co_dir, address, label, reusable=False, *, replace_pending=Fals
                         and record["label"].strip() == label and ticket_available(record, now)):
                     record["revoked_at"] = now
         records[code] = {"label": label, "created_at": now, "used_at": None, "reusable": reusable}
+        if no_ai:
+            records[code]["no_ai"] = True
     return format_ticket(address, code)
 
 
